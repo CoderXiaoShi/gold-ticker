@@ -38,6 +38,7 @@ open GoldTicker.app                                    # 运行
 | 不透明度 | 100/92/80/65/50% | 同左 |
 | 刷新频率 | 3/5/10/30 秒 | 同左 |
 | 置顶 / 鼠标穿透 | 支持 | 支持（穿透后从状态栏图标关闭） |
+| 今日走势图 | ✅ 分时曲线 + 悬浮十字线提示（30s 自动刷新） | ⏳ **待同步**（规格见 [../DESIGN.md](../DESIGN.md) §3.8/§5.5） |
 | 开机自启 | HKCU Run 注册表 | LaunchAgent（`~/Library/LaunchAgents/com.goldticker.widget.plist`） |
 
 ## 数据来源与容灾（与 Windows 版完全一致）

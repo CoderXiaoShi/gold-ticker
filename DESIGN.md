@@ -119,6 +119,16 @@
 - macOS：`Timer`（`tolerance 0.5 s` 省 CPU）+ `isFetching` 标志防重入。
 - 拉取在线程池执行，结果经窗口消息（`WM_APP_DATA_UPDATED`）/ 主队列 `DispatchQueue` 回到 UI 线程渲染。
 
+### 3.8 今日分时走势（内嵌走势行，目前仅 Windows 版）
+
+- **接口**：东方财富分时 `push2his.eastmoney.com/api/qt/stock/trends2/get`，`secid` 与行情主源同一套映射（118.AU9999 / 118.AUTD / 113.aum / 122.XAU / 101.GC00Y）；`fields2=f51,f52,f53`（时间/开/价）；`fields1` 保留全集以返回 `preClose`（昨收基准）。`ndays=1`。
+- **返回格式**：`"yyyy-MM-dd HH:mm,open,price[,…]"` 分钟级数组 + `data.preClose`。
+- **日历日过滤**：仅保留日期 = 今天的点 → X 轴固定为今日 **00:00 → 24:00**（分钟刻度映射 0..1440）。SGE 夜盘昨晚 20:00 后的部分属于昨一自然日，由次日在 00:00–02:30 段展示。
+- **国际折算品种**：取 `122.XAU` 分时，逐点乘 `LatestUsdCnh ÷ 31.1034768` 折算为 ¥/g（近似值，忽略日内汇率波动）。
+- **刷新**：窗口可见时每 30 s 拉取；失败且无任何数据时 5 s 快速重试；切品种立即重拉；HTTP 读缓冲已改为每请求独立分配，允许与行情并发抓取。
+- **链路兜底**：分时接口偶发服务端抖动/代理链路重置，抓取会话依次尝试 **代理 → 直连 → 代理**（独立 NO_PROXY WinHTTP 会话），大幅提升弱代理环境成功率。
+- **与行情互不影响**：走势数据失败不影响悬浮窗报价；界面显示错误态与自动重试提示，旧数据保留展示。
+
 ---
 
 ## 4. 网络安全设计
@@ -183,9 +193,18 @@
 ### 5.4 其他交互
 
 - **双击**：双行 ↔ 极简胶囊切换。
-- **右键悬浮窗 / 托盘图标**：完整设置菜单（品种 6 选 1、模式、主题、配色习惯、不透明度 5 档、频率 4 档、置顶、鼠标穿透、自启、立即刷新、隐藏/显示、重置位置、退出）。
+- **右键悬浮窗 / 托盘图标**：完整设置菜单（品种 6 选 1、模式、今日走势图开关、主题、配色习惯、不透明度 5 档、频率 4 档、置顶、鼠标穿透、自启、立即刷新、隐藏/显示、重置位置、退出）。
 - **鼠标穿透**开启后悬浮窗不响应鼠标，从托盘/状态栏菜单可关闭（防自锁）。
 - 悬浮窗不抢焦点（`WS_EX_NOACTIVATE` / `nonactivatingPanel`），点击其他窗口不受影响。
+
+### 5.5 内嵌今日走势行（目前仅 Windows 版）
+
+- **形态**：不做独立窗口——在双行模式卡片底部内嵌一条迷你分时走势（卡片 96 → 138 逻辑像素，仅加高 42：分隔线 + 绘图区，无行头文字）；极简胶囊模式下自动隐藏。菜单「今日走势」开关，状态持久化（`ShowTrendChart`，默认开）。
+- **布局**：分隔线 → 绘图区（约 226×38：纵向淡网格每 6 小时、昨收金色虚线基准、曲线下同色渐变填充、收盘点光晕圆点、X 轴刻度 00:00/12:00/24:00 以 8.5 px 半透明叠加在图内底部——零额外高度）。X 轴固定今日 00:00 → 24:00（分钟 0..1440 线性映射）。
+- **曲线**：按日涨跌方向取色（红涨绿跌/绿涨红跌随全局开关）。
+- **悬浮交互**：`WM_MOUSEMOVE` → 光标逻辑坐标落在绘图区内 → 二分查找最近分钟点 → 竖向十字虚线 + 圆点 + 提示框（**时间 / 相对昨收涨跌% / 该时刻价格 / 今日最高·最低**，颜色跟随方向）；提示框近边缘自动翻转避让；`WM_MOUSELEAVE` 清除。
+- **刷新**：30 s 周期定时器（仅在双行 + 开启时拉取）；切品种/立即刷新立即重拉；无数据时 5 s 快速重试；抓取会话依次尝试 代理 → 直连 → 代理（见 §3.8），旧数据保留展示。
+- **不抢焦点/不额外占屏**：无独立窗口、无额外托盘/任务栏占用，随浮窗一起拖动与吸附。
 
 ---
 
@@ -195,11 +214,11 @@
 
 | 指标 | 数值 | 手段 |
 |---|---|---|
-| 二进制体积 | 55,808 B（54.5 KB） | 仅引用 `mscorlib`+`System.Drawing`；`/optimize+`；无资源文件（托盘图标代码生成） |
-| 任务管理器私有工作集 | 裁剪前 ~8.55 MB → **~3.13 MB** | 启动 2.5 s 后 `SetProcessWorkingSetSize(-1,-1)` 一次性裁剪 |
+| 二进制体积 | 72,704 B（~71 KB，含内嵌走势行） | 仅引用 `mscorlib`+`System.Drawing`；`/optimize+`；无资源文件（托盘图标代码生成） |
+| 任务管理器私有工作集 | 裁剪前 ~8.55 MB → **~3.13 MB**（悬浮窗主体；走势图渲染另占少量 GC 堆，数据渲染后自动裁剪） | 启动 2.5 s 后 `SetProcessWorkingSetSize(-1,-1)` 一次性裁剪；走势图数据渲染后同样裁剪 |
 | GDI / USER 句柄 | 23 / 27，跨刷新**零增长** | GDI 句柄按帧严格 Create/Delete 配对；字体按 DPI 缓存复用 |
 | 重型组件 | **未加载** WinForms/WPF/Webview2/System.Xml/System.Configuration | 窗口/菜单/托盘全走 P/Invoke |
-| 网络内存 | 复用单块 4 KB 读缓冲 + 65536 B 上限 | 手写 JSON/文本解析，无反序列化框架 |
+| 网络内存 | 每请求独立 16 KB 读缓冲 + 65536 B 上限（允许行情与走势并发） | 手写 JSON/文本解析，无反序列化框架 |
 
 ### 6.2 macOS（预期，待真机验证）
 
@@ -230,6 +249,7 @@
 | 刷新秒 | `RefreshSeconds` | `RefreshSeconds` | 5 | 3/5/10/30 |
 | 置顶 | `AlwaysOnTop` | `AlwaysOnTop` | true | bool |
 | 鼠标穿透 | `ClickThrough` | `ClickThrough` | false | bool |
+| 显示走势图 | `ShowTrendChart` | （待同步） | false | bool |
 | 窗口位置 | `WindowX`/`WindowY`（+`HasSavedPosition`） | 同左 | 无（右上角） | 像素坐标 |
 | 自启状态 | 注册表 `HKCU\...\Run` 值 `GoldTicker` | `~/Library/LaunchAgents/com.goldticker.widget.plist` | 关 | — |
 
@@ -248,7 +268,8 @@
 | 容灾/折算/状态机逻辑 | `GoldDataService.cs`（CommitSnapshot/EnsureConverted） | `DataService.swift`（commit/ensureConverted） |
 | 安全校验规则/网段 | `GoldDataService.cs`（ValidatePublicHttpUrl + IsBlocked*） | `DataService.swift`（validatePublicHttpURL + isBlocked*） |
 | 布局/尺寸/渲染 | `FloatingWindow.cs`（逻辑常量 + DrawDual/DrawCompact） | `PanelController.swift`（尺寸常量 + applyLayout/render） |
-| 主题配色 | `FloatingWindow.cs`（palette 分支） | `PanelController.swift`（palette()） |
+| 主题配色 | `ThemePalette.cs`（共享） | `PanelController.swift`（palette()） |
+| 今日走势行 | `FloatingWindow.cs`（内嵌绘制 + 悬浮）+ `GoldDataService.FetchIntradayTrend` + `TrendData.cs` | **待同步**（见 §3.8/§5.5 规格与 §10.3 说明） |
 | 菜单项 | `FloatingWindow.cs`（ShowContextMenu + 命令 ID） | `PanelController.swift`（fillMenu + @objc 动作） |
 | 开机自启 | `Config.cs`（注册表） | `AppConfig.swift`（LaunchAgent） |
 | 自检用例 | `Program.cs`（RunSelfTest） | `SelfTest.swift` |
@@ -263,6 +284,7 @@
 2. 主源（东方财富）实测抓取——黄金9999 与伦敦金必须同时有效。
 3. 备源 1（新浪）实测抓取——同上。
 4. 统一入口 `FetchLatest`——健康状态 ≠ 离线，且"国际折算"品种有效（验证汇率+公式）。
+5. 今日分时走势（`FetchIntradayTrend`）——点数 > 0、时间升序、High/Low > 0；输出首末点时间与价格、昨收基准。
 
 ### 10.2 Windows 实测记录（2026-12-01，本机）
 

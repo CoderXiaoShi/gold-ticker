@@ -39,6 +39,7 @@ namespace GoldTicker
         public int RefreshSeconds;      // 3, 5, 10, 30
         public bool AlwaysOnTop;
         public bool ClickThrough;
+        public bool ShowTrendChart;    // 今日分时走势图窗口
         public double HoldGrams;       // 持有黄金克数，<=0 表示未设置
 
         public AppConfig()
@@ -54,6 +55,7 @@ namespace GoldTicker
             RefreshSeconds = 5;
             AlwaysOnTop = true;
             ClickThrough = false;
+            ShowTrendChart = true;
             HoldGrams = 0;
         }
 
@@ -141,6 +143,10 @@ namespace GoldTicker
                     {
                         cfg.ClickThrough = bv;
                     }
+                    else if (key == "ShowTrendChart" && bool.TryParse(val, out bv))
+                    {
+                        cfg.ShowTrendChart = bv;
+                    }
                     else if (key == "HoldGrams" && double.TryParse(val, NumberStyles.Float, CultureInfo.InvariantCulture, out dv))
                     {
                         if (dv < 0) dv = 0;
@@ -181,6 +187,7 @@ namespace GoldTicker
                 sb.Append("RefreshSeconds=").AppendLine(RefreshSeconds.ToString(CultureInfo.InvariantCulture));
                 sb.Append("AlwaysOnTop=").AppendLine(AlwaysOnTop ? "true" : "false");
                 sb.Append("ClickThrough=").AppendLine(ClickThrough ? "true" : "false");
+                sb.Append("ShowTrendChart=").AppendLine(ShowTrendChart ? "true" : "false");
                 sb.Append("HoldGrams=").AppendLine(HoldGrams.ToString("0.###", CultureInfo.InvariantCulture));
 
                 File.WriteAllText(path, sb.ToString(), Encoding.UTF8);

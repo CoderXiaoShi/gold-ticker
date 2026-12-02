@@ -18,6 +18,8 @@ echo Building GoldTicker.exe using %CSC% ...
     /out:GoldTicker.exe ^
     src\NativeMethods.cs ^
     src\Config.cs ^
+    src\ThemePalette.cs ^
+    src\TrendData.cs ^
     src\GoldDataService.cs ^
     src\FloatingWindow.cs ^
     src\Program.cs

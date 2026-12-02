@@ -5,6 +5,8 @@ using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Globalization;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
 
 namespace GoldTicker
 {
@@ -17,11 +19,13 @@ namespace GoldTicker
         private const int LogicalDualHeight = 96;
         private const int LogicalCompactWidth = 200;
         private const int LogicalCompactHeight = 38;
+        private const int LogicalTrendSectionHeight = 42; // 双行模式下内嵌“今日走势”行的高度（仅分隔线 + 迷你图，无行头）
         private const int LogicalShadowPad = 6;
         private const int SnapEdgeDistance = 12;
 
         private static readonly IntPtr TimerFlashId = new IntPtr(101);
         private static readonly IntPtr TimerTrimId = new IntPtr(102);
+        private static readonly IntPtr TimerTrendRefreshId = new IntPtr(103); // 走势数据周期拉取（30s）
 
         // Native menu command IDs
         private const uint CmdInstBase = 1000;      // 1000..1005
@@ -42,12 +46,14 @@ namespace GoldTicker
         private const uint CmdToggleTopMost = 1600;
         private const uint CmdToggleClickThrough = 1601;
         private const uint CmdToggleAutoStart = 1602;
+        private const uint CmdToggleChart = 1120;
         private const uint CmdRefreshNow = 1700;
         private const uint CmdToggleVisible = 1701;
         private const uint CmdResetPosition = 1702;
         private const uint CmdExit = 1999;
 
         private readonly AppConfig _config;
+        private readonly GoldDataService _service;
         private readonly Action _onRequestRefresh;
         private readonly Action<int> _onIntervalChanged;
         private readonly NativeMethods.WndProcDelegate _wndProcKeepAlive;
@@ -61,8 +67,6 @@ namespace GoldTicker
         private bool _trackingLeave;
         private bool _isDragging;
         private bool _dragMoved;
-        private bool _editingGrams;
-        private string _editText = "";
         private NativeMethods.POINT _dragStartCursor;
         private NativeMethods.POINT _dragStartWindow;
 
@@ -77,6 +81,36 @@ namespace GoldTicker
         private readonly object _snapshotLock = new object();
         private GoldSnapshot _pendingSnapshot;
 
+        // 今日分时走势（内嵌行）
+        private IntradayTrend _trend;
+        private string _trendError;
+        private bool _trendLoading;
+        private GoldInstrument _trendInstrument = (GoldInstrument)(-1);
+        private int _trendLastFetchTick = -100000;
+        private int _trendFetching;
+        private readonly object _trendPendingLock = new object();
+        private IntradayTrend _trendPending;
+        private string _trendPendingError;
+        private GoldInstrument _trendPendingInstrument;
+        private int _trendHoverIndex = -1;
+        private RectangleF _trendPlotRect; // 逻辑坐标（窗口位图基准），渲染时刷新
+        private bool _trendPlotValid;
+        private double _trendYMin;
+        private double _trendYMax;
+        private bool _trendHasScale;
+
+        // Native EDIT control: caret, arrow keys, selection highlight, Enter/Esc handled natively
+        private const string GramsEditClassName = "GoldTickerGramsEdit_v1";
+        private IntPtr _editHolder;
+        private IntPtr _editBox;
+        private IntPtr _editOldProc;
+        private IntPtr _editBgBrush;
+        private IntPtr _editBorderBrush;
+        private IntPtr _editFont;
+        private bool _editActive;
+        private readonly NativeMethods.WndProcDelegate _editHolderProcKeepAlive;
+        private readonly NativeMethods.WndProcDelegate _editBoxProcKeepAlive;
+
         // Cached fonts per DPI
         private int _cachedFontDpi;
         private Font _fontMainPrice;
@@ -85,6 +119,7 @@ namespace GoldTicker
         private Font _fontSubPrice;
         private Font _fontLabel;
         private Font _fontTiny;
+        private Font _fontMicro;
 
         private bool _disposed;
 
@@ -93,12 +128,15 @@ namespace GoldTicker
             get { return _hwnd; }
         }
 
-        public FloatingWindow(AppConfig config, Action onRequestRefresh, Action<int> onIntervalChanged)
+        public FloatingWindow(AppConfig config, GoldDataService service, Action onRequestRefresh, Action<int> onIntervalChanged)
         {
             _config = config;
+            _service = service;
             _onRequestRefresh = onRequestRefresh;
             _onIntervalChanged = onIntervalChanged;
             _wndProcKeepAlive = new NativeMethods.WndProcDelegate(WndProc);
+            _editHolderProcKeepAlive = new NativeMethods.WndProcDelegate(GramsHolderProc);
+            _editBoxProcKeepAlive = new NativeMethods.WndProcDelegate(GramsBoxProc);
             _taskbarCreatedMsg = NativeMethods.RegisterWindowMessage("TaskbarCreated");
             _snapshot = new GoldSnapshot();
         }
@@ -149,6 +187,8 @@ namespace GoldTicker
             NativeMethods.ShowWindow(_hwnd, NativeMethods.SW_SHOWNOACTIVATE);
             ApplyTopMostAndExStyles();
             NativeMethods.SetTimer(_hwnd, TimerTrimId, 2500, IntPtr.Zero);
+            NativeMethods.SetTimer(_hwnd, TimerTrendRefreshId, 30000, IntPtr.Zero);
+            BeginTrendFetch();
             return true;
         }
 
@@ -162,11 +202,18 @@ namespace GoldTicker
             NativeMethods.PostMessage(_hwnd, NativeMethods.WM_APP_DATA_UPDATED, IntPtr.Zero, IntPtr.Zero);
         }
 
+        private bool TrendWanted
+        {
+            get { return _config.ShowTrendChart && !_config.CompactMode; }
+        }
+
         private void RecalcWindowSize()
         {
             float scale = _dpi / 96.0f;
             int cardW = _config.CompactMode ? LogicalCompactWidth : LogicalDualWidth;
-            int cardH = _config.CompactMode ? LogicalCompactHeight : LogicalDualHeight;
+            int cardH = _config.CompactMode
+                ? LogicalCompactHeight
+                : LogicalDualHeight + (TrendWanted ? LogicalTrendSectionHeight : 0);
             _winWidth = (int)Math.Round((cardW + LogicalShadowPad * 2) * scale);
             _winHeight = (int)Math.Round((cardH + LogicalShadowPad * 2) * scale);
         }
@@ -273,6 +320,10 @@ namespace GoldTicker
                     HandleDataUpdated();
                     return IntPtr.Zero;
 
+                case NativeMethods.WM_APP_TREND_UPDATED:
+                    ApplyTrendUpdate();
+                    return IntPtr.Zero;
+
                 case NativeMethods.WM_APP_SHOW_EXISTING:
                     ShowAndBringToFront();
                     return IntPtr.Zero;
@@ -284,14 +335,13 @@ namespace GoldTicker
                 case NativeMethods.WM_LBUTTONDOWN:
                     if (!_config.ClickThrough)
                     {
-                        if (TryHitHoldGramsArea())
+                        if (_editActive)
                         {
-                            BeginEditGrams();
-                            return IntPtr.Zero;
-                        }
-                        if (_editingGrams)
-                        {
-                            CommitEdit(); // 点击其他区域，提交编辑
+                            if (TryHitHoldGramsArea())
+                            {
+                                return IntPtr.Zero; // 编辑中点击输入框区域：不提交、不拖动
+                            }
+                            CommitGrams();
                         }
                         NativeMethods.POINT pt;
                         NativeMethods.GetCursorPos(out pt);
@@ -319,19 +369,24 @@ namespace GoldTicker
                             MoveWithEdgeSnap(_dragStartWindow.X + dx, _dragStartWindow.Y + dy);
                         }
                     }
-                    else if (!_trackingLeave)
+                    else
                     {
-                        _trackingLeave = true;
-                        if (!_isHover)
+                        bool wasHover = _isHover;
+                        if (!_trackingLeave)
                         {
+                            _trackingLeave = true;
                             _isHover = true;
+                            NativeMethods.TRACKMOUSEEVENT tme = new NativeMethods.TRACKMOUSEEVENT();
+                            tme.cbSize = (uint)Marshal.SizeOf(typeof(NativeMethods.TRACKMOUSEEVENT));
+                            tme.dwFlags = NativeMethods.TME_LEAVE;
+                            tme.hwndTrack = hWnd;
+                            NativeMethods.TrackMouseEvent(ref tme);
+                        }
+                        bool trendChanged = UpdateTrendHover();
+                        if (!wasHover || trendChanged)
+                        {
                             Render();
                         }
-                        NativeMethods.TRACKMOUSEEVENT tme = new NativeMethods.TRACKMOUSEEVENT();
-                        tme.cbSize = (uint)Marshal.SizeOf(typeof(NativeMethods.TRACKMOUSEEVENT));
-                        tme.dwFlags = NativeMethods.TME_LEAVE;
-                        tme.hwndTrack = hWnd;
-                        NativeMethods.TrackMouseEvent(ref tme);
                     }
                     return IntPtr.Zero;
 
@@ -353,37 +408,17 @@ namespace GoldTicker
                 case NativeMethods.WM_LBUTTONDBLCLK:
                     if (!_config.ClickThrough)
                     {
-                        if (_editingGrams && TryHitHoldGramsArea())
+                        if (TryHitHoldGramsArea())
                         {
-                            return IntPtr.Zero; // 编辑中，双击不切换模式
+                            if (_editActive) return IntPtr.Zero; // 已在编辑
+                            _isDragging = false;
+                            NativeMethods.ReleaseCapture();
+                            BeginEditGrams(); // 双击克数区域进入编辑
+                            return IntPtr.Zero;
                         }
                         ToggleCompactMode();
                     }
                     return IntPtr.Zero;
-
-                case NativeMethods.WM_KEYDOWN:
-                    if (_editingGrams)
-                    {
-                        HandleEditKey((int)wParam.ToInt64());
-                        return IntPtr.Zero;
-                    }
-                    break;
-
-                case NativeMethods.WM_CHAR:
-                    if (_editingGrams)
-                    {
-                        HandleEditChar((char)(wParam.ToInt64() & 0xFFFF));
-                        return IntPtr.Zero;
-                    }
-                    break;
-
-                case NativeMethods.WM_KILLFOCUS:
-                    if (_editingGrams)
-                    {
-                        CommitEdit();
-                        return IntPtr.Zero;
-                    }
-                    break;
 
                 case NativeMethods.WM_RBUTTONUP:
                     ShowContextMenu();
@@ -391,9 +426,19 @@ namespace GoldTicker
 
                 case NativeMethods.WM_MOUSELEAVE:
                     _trackingLeave = false;
+                    bool needRender = false;
                     if (_isHover)
                     {
                         _isHover = false;
+                        needRender = true;
+                    }
+                    if (_trendHoverIndex != -1)
+                    {
+                        _trendHoverIndex = -1;
+                        needRender = true;
+                    }
+                    if (needRender)
+                    {
                         Render();
                     }
                     return IntPtr.Zero;
@@ -413,6 +458,15 @@ namespace GoldTicker
                         NativeMethods.KillTimer(hWnd, TimerTrimId);
                         NativeMethods.TrimWorkingSet();
                     }
+                    else if (wParam == TimerTrendRefreshId)
+                    {
+                        bool stale = (Environment.TickCount - _trendLastFetchTick) > 20000;
+                        if (TrendWanted && !_trendLoading &&
+                            (stale || _trendInstrument != _config.PrimaryInstrument || (_trend == null && _trendError != null)))
+                        {
+                            BeginTrendFetch();
+                        }
+                    }
                     return IntPtr.Zero;
 
                 case NativeMethods.WM_DPICHANGED:
@@ -422,6 +476,7 @@ namespace GoldTicker
                         _dpi = newDpi;
                         RecalcWindowSize();
                         ClampPositionToWorkArea(GetWorkAreaForPoint(new NativeMethods.POINT(_winX, _winY)));
+                        ApplyTopMostAndExStyles();
                         Render();
                     }
                     return IntPtr.Zero;
@@ -436,7 +491,9 @@ namespace GoldTicker
                     return IntPtr.Zero;
 
                 case NativeMethods.WM_DESTROY:
+                    DestroyGramsEditor();
                     RemoveTrayIcon();
+                    NativeMethods.KillTimer(hWnd, TimerTrendRefreshId);
                     DisposeFonts();
                     NativeMethods.PostQuitMessage(0);
                     return IntPtr.Zero;
@@ -537,6 +594,7 @@ namespace GoldTicker
             _config.HasSavedPosition = true;
             _config.Save();
             Render();
+            BeginTrendFetch(); // 切回双行时若走势陈旧则拉取
         }
 
         private void ShowContextMenu()
@@ -564,6 +622,9 @@ namespace GoldTicker
                 AppendCheckItem(hSubInst, CmdInstBase + 4, "国际折算金价 (24h · ¥/g)", _config.PrimaryInstrument == GoldInstrument.XauCnyGram);
                 AppendCheckItem(hSubInst, CmdInstBase + 5, "COMEX 黄金期货 ($/oz)", _config.PrimaryInstrument == GoldInstrument.ComexGc);
                 NativeMethods.AppendMenu(hMenu, NativeMethods.MF_POPUP, (UIntPtr)(ulong)hSubInst.ToInt64(), "显示品种");
+
+                // 今日走势行
+                AppendCheckItem(hMenu, CmdToggleChart, "今日走势（悬浮看价格）", _config.ShowTrendChart);
 
                 // Mode
                 AppendCheckItem(hMenu, CmdModeDual, "双行模式（国内+国际）", !_config.CompactMode);
@@ -660,6 +721,7 @@ namespace GoldTicker
                 _config.Save();
                 AddOrUpdateTrayIcon(false);
                 Render();
+                BeginTrendFetch();
                 return;
             }
 
@@ -678,6 +740,15 @@ namespace GoldTicker
                     break;
                 case CmdModeCompact:
                     if (!_config.CompactMode) ToggleCompactMode();
+                    break;
+                case CmdToggleChart:
+                    _config.ShowTrendChart = !_config.ShowTrendChart;
+                    _config.Save();
+                    RecalcWindowSize();
+                    ClampPositionToWorkArea(GetWorkAreaForPoint(new NativeMethods.POINT(_winX, _winY)));
+                    ApplyTopMostAndExStyles();
+                    Render();
+                    BeginTrendFetch();
                     break;
                 case CmdColorRedUp:
                     _config.RedUpGreenDown = true;
@@ -714,6 +785,7 @@ namespace GoldTicker
                     break;
                 case CmdRefreshNow:
                     if (_onRequestRefresh != null) _onRequestRefresh();
+                    BeginTrendFetch();
                     break;
                 case CmdToggleVisible:
                     _isVisible = !_isVisible;
@@ -749,67 +821,180 @@ namespace GoldTicker
 
         private void BeginEditGrams()
         {
-            if (_editingGrams) return;
-            _editingGrams = true;
-            _editText = _config.HoldGrams > 0 ? FormatGrams(_config.HoldGrams) : "";
+            if (_editActive) return;
+            EnsureGramsEditor();
+            if (_editHolder == IntPtr.Zero || _editBox == IntPtr.Zero) return;
 
-            // 临时移除 NOACTIVATE，让窗口能接收键盘焦点
-            long ex = NativeMethods.GetWindowLongPtr(_hwnd, NativeMethods.GWL_EXSTYLE).ToInt64();
-            ex &= ~((long)NativeMethods.WS_EX_NOACTIVATE);
-            NativeMethods.SetWindowLongPtr(_hwnd, NativeMethods.GWL_EXSTYLE, new IntPtr(ex));
-            NativeMethods.SetForegroundWindow(_hwnd);
-            NativeMethods.SetFocus(_hwnd);
-            Render();
+            _editActive = true;
+            RecreateGramsBrushes();
+            EnsureEditFont();
+
+            float s = _dpi / 96.0f;
+            int ex = _winX + (int)Math.Round((LogicalShadowPad + 12.0f) * s);
+            int ey = _winY + (int)Math.Round((LogicalShadowPad + 72.5f) * s);
+            int ew = (int)Math.Round(138.0f * s);
+            int eh = (int)Math.Round(21.0f * s);
+            NativeMethods.SetWindowPos(_editHolder, NativeMethods.HWND_TOPMOST, ex, ey, ew, eh, NativeMethods.SWP_NOACTIVATE);
+            NativeMethods.SetWindowPos(_editBox, IntPtr.Zero, 2, 2, ew - 4, eh - 4, NativeMethods.SWP_NOZORDER | NativeMethods.SWP_NOACTIVATE);
+
+            NativeMethods.SetWindowText(_editBox, _config.HoldGrams > 0 ? FormatGrams(_config.HoldGrams) : "");
+            NativeMethods.ShowWindow(_editHolder, NativeMethods.SW_SHOWNA);
+            NativeMethods.SetForegroundWindow(_editHolder);
+            NativeMethods.SetFocus(_editBox);
+            NativeMethods.SendMessage(_editBox, NativeMethods.EM_SETSEL, IntPtr.Zero, (IntPtr)(-1)); // select all
         }
 
-        private void HandleEditKey(int vk)
+        private void EnsureGramsEditor()
         {
-            if (vk == NativeMethods.VK_RETURN)
-            {
-                CommitEdit();
-            }
-            else if (vk == NativeMethods.VK_ESCAPE)
-            {
-                CancelEdit();
-            }
-            else if (vk == NativeMethods.VK_BACK)
-            {
-                if (_editText.Length > 0)
-                {
-                    _editText = _editText.Substring(0, _editText.Length - 1);
-                    Render();
-                }
-            }
+            if (_editHolder != IntPtr.Zero) return;
+            IntPtr hInstance = NativeMethods.GetModuleHandle(null);
+            NativeMethods.WNDCLASSEX wc = new NativeMethods.WNDCLASSEX();
+            wc.cbSize = (uint)Marshal.SizeOf(typeof(NativeMethods.WNDCLASSEX));
+            wc.lpfnWndProc = _editHolderProcKeepAlive;
+            wc.hInstance = hInstance;
+            wc.hCursor = NativeMethods.LoadCursor(IntPtr.Zero, new IntPtr(NativeMethods.IDC_ARROW));
+            wc.lpszClassName = GramsEditClassName;
+            NativeMethods.RegisterClassEx(ref wc);
+
+            _editHolder = NativeMethods.CreateWindowEx(
+                NativeMethods.WS_EX_TOPMOST | NativeMethods.WS_EX_TOOLWINDOW,
+                GramsEditClassName,
+                "",
+                NativeMethods.WS_POPUP,
+                0, 0, 10, 10,
+                IntPtr.Zero, IntPtr.Zero, hInstance, IntPtr.Zero);
+            if (_editHolder == IntPtr.Zero) return;
+
+            uint editStyle = (uint)(NativeMethods.WS_CHILD | NativeMethods.ES_AUTOHSCROLL) | NativeMethods.WS_VISIBLE;
+            // 用 ANSI 版创建：内容仅为数字（ASCII），与委托 thunk 的 ANSI 语义一致，避免 WM_GETTEXT 的 A/W 转换丢字符
+            _editBox = NativeMethods.CreateWindowExA(
+                0,
+                "EDIT",
+                "",
+                editStyle,
+                2, 2, 6, 6,
+                _editHolder,
+                new IntPtr(1),
+                hInstance,
+                IntPtr.Zero);
+            if (_editBox == IntPtr.Zero) return;
+
+            _editOldProc = NativeMethods.GetWindowLongPtr(_editBox, NativeMethods.GWL_WNDPROC);
+            NativeMethods.SetWindowLongPtr(_editBox, NativeMethods.GWL_WNDPROC, Marshal.GetFunctionPointerForDelegate(_editBoxProcKeepAlive));
+
+            // 纯数字输入，禁用 IME 组字（中文输入法会截获数字键导致输入丢失）
+            NativeMethods.ImmAssociateContext(_editBox, IntPtr.Zero);
         }
 
-        private void HandleEditChar(char c)
+        private void RecreateGramsBrushes()
         {
-            if (c >= '0' && c <= '9')
-            {
-                if (_editText.Length < 10)
-                {
-                    _editText = _editText + c;
-                    Render();
-                }
-            }
-            else if (c == '.')
-            {
-                if (_editText.IndexOf('.') < 0 && _editText.Length < 10)
-                {
-                    if (_editText.Length == 0) _editText = "0";
-                    _editText = _editText + '.';
-                    Render();
-                }
-            }
+            if (_editBgBrush != IntPtr.Zero) NativeMethods.DeleteObject(_editBgBrush);
+            if (_editBorderBrush != IntPtr.Zero) NativeMethods.DeleteObject(_editBorderBrush);
+            ThemePalette pal = ThemePalette.Get(_config.Theme, false);
+            _editBgBrush = NativeMethods.CreateSolidBrush(ColorRef(pal.BgTop));
+            _editBorderBrush = NativeMethods.CreateSolidBrush(ColorRef(pal.GoldAccent));
         }
 
-        private void CommitEdit()
+        private void EnsureEditFont()
         {
-            if (!_editingGrams) return;
-            _editingGrams = false;
+            if (_editFont != IntPtr.Zero) NativeMethods.DeleteObject(_editFont);
+            _editFont = _fontSubPrice.ToHfont();
+            NativeMethods.SendMessage(_editBox, NativeMethods.WM_SETFONT, _editFont, IntPtr.Zero);
+        }
+
+        private IntPtr GramsHolderProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
+        {
+            switch (msg)
+            {
+                case NativeMethods.WM_CTLCOLOREDIT:
+                    ThemePalette pal = ThemePalette.Get(_config.Theme, false);
+                    NativeMethods.SetTextColor(lParam, ColorRef(pal.PrimaryText));
+                    NativeMethods.SetBkColor(lParam, ColorRef(pal.BgTop));
+                    return _editBgBrush;
+
+                case NativeMethods.WM_COMMAND:
+                    // HIWORD(wParam) = notification code (EN_KILLFOCUS 等)；lParam 是控件句柄，不可用来取通知码
+                    int note = (int)((wParam.ToInt64() >> 16) & 0xFFFF);
+                    if (note == NativeMethods.EN_KILLFOCUS)
+                    {
+                        CommitGrams();
+                    }
+                    return IntPtr.Zero;
+
+                case NativeMethods.WM_ERASEBKGND:
+                    return new IntPtr(1);
+
+                case NativeMethods.WM_PAINT:
+                    {
+                        NativeMethods.PAINTSTRUCT ps = new NativeMethods.PAINTSTRUCT();
+                        IntPtr hdc = NativeMethods.BeginPaint(hWnd, ref ps);
+                        if (hdc != IntPtr.Zero)
+                        {
+                            NativeMethods.RECT rc;
+                            NativeMethods.GetClientRect(hWnd, out rc);
+                            if (_editBgBrush != IntPtr.Zero) NativeMethods.FillRect(hdc, ref rc, _editBgBrush);
+                            if (_editBorderBrush != IntPtr.Zero) NativeMethods.FrameRect(hdc, ref rc, _editBorderBrush);
+                            NativeMethods.EndPaint(hWnd, ref ps);
+                        }
+                        return IntPtr.Zero;
+                    }
+            }
+            return NativeMethods.DefWindowProc(hWnd, msg, wParam, lParam);
+        }
+
+        private IntPtr GramsBoxProc(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam)
+        {
+            switch (msg)
+            {
+                case NativeMethods.WM_GETTEXT:
+                    IntPtr r = NativeMethods.CallWindowProc(_editOldProc, hWnd, msg, wParam, lParam);
+                    return r;
+                case NativeMethods.WM_GETTEXTLENGTH:
+                    IntPtr rl = NativeMethods.CallWindowProc(_editOldProc, hWnd, msg, wParam, lParam);
+                    return rl;
+                case NativeMethods.WM_KEYDOWN:
+                    int vk = (int)wParam.ToInt64();
+                    if (vk == NativeMethods.VK_RETURN)
+                    {
+                        CommitGrams();
+                        return IntPtr.Zero;
+                    }
+                    if (vk == NativeMethods.VK_ESCAPE)
+                    {
+                        CancelGrams();
+                        return IntPtr.Zero;
+                    }
+                    break;
+                case NativeMethods.WM_CHAR:
+                    int c = (int)wParam.ToInt64();
+                    if (c == 13 || c == 27) return IntPtr.Zero;
+                    break;
+            }
+            return NativeMethods.CallWindowProc(_editOldProc, hWnd, msg, wParam, lParam);
+        }
+
+        private void CommitGrams()
+        {
+            if (!_editActive) return;
+            _editActive = false;
+            int len = (int)NativeMethods.SendMessage(_editBox, NativeMethods.WM_GETTEXTLENGTH, IntPtr.Zero, IntPtr.Zero).ToInt32();
+            IntPtr pText = Marshal.AllocHGlobal(len + 8);
+            string raw;
+            try
+            {
+                IntPtr copied = NativeMethods.SendMessage(_editBox, NativeMethods.WM_GETTEXT, (IntPtr)(len + 8), pText);
+                raw = Marshal.PtrToStringUni(pText);
+                byte[] bytes = new byte[len + 8];
+                Marshal.Copy(pText, bytes, 0, len + 8);
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(pText);
+            }
+            string trimmed = (raw ?? "").Trim();
+            NativeMethods.ShowWindow(_editHolder, NativeMethods.SW_HIDE);
 
             double grams;
-            string trimmed = _editText.Trim();
             if (trimmed.Length == 0)
             {
                 grams = 0;
@@ -822,35 +1007,39 @@ namespace GoldTicker
             }
             else
             {
-                grams = _config.HoldGrams; // 无效输入，保持原值
+                grams = _config.HoldGrams; // keep old value on invalid input
             }
 
-            _editText = "";
             _config.HoldGrams = grams;
             _config.Save();
-            ApplyTopMostAndExStyles(); // 恢复 NOACTIVATE
-            Render();
             AddOrUpdateTrayIcon(false);
-        }
-
-        private void CancelEdit()
-        {
-            if (!_editingGrams) return;
-            _editingGrams = false;
-            _editText = "";
-            ApplyTopMostAndExStyles(); // 恢复 NOACTIVATE
             Render();
         }
 
-        private double ParseEditGrams()
+        private void CancelGrams()
         {
-            double v;
-            if (double.TryParse(_editText, NumberStyles.Float, CultureInfo.InvariantCulture, out v) ||
-                double.TryParse(_editText, NumberStyles.Float, CultureInfo.CurrentCulture, out v))
+            if (!_editActive) return;
+            _editActive = false;
+            NativeMethods.ShowWindow(_editHolder, NativeMethods.SW_HIDE);
+            Render();
+        }
+
+        private void DestroyGramsEditor()
+        {
+            if (_editHolder != IntPtr.Zero)
             {
-                return v > 0 ? v : 0;
+                NativeMethods.DestroyWindow(_editHolder);
+                _editHolder = IntPtr.Zero;
+                _editBox = IntPtr.Zero;
             }
-            return 0;
+            if (_editBgBrush != IntPtr.Zero) { NativeMethods.DeleteObject(_editBgBrush); _editBgBrush = IntPtr.Zero; }
+            if (_editBorderBrush != IntPtr.Zero) { NativeMethods.DeleteObject(_editBorderBrush); _editBorderBrush = IntPtr.Zero; }
+            if (_editFont != IntPtr.Zero) { NativeMethods.DeleteObject(_editFont); _editFont = IntPtr.Zero; }
+        }
+
+        private static uint ColorRef(Color c)
+        {
+            return (uint)(c.R | (c.G << 8) | (c.B << 16));
         }
 
         private GoldQuote GetGramPriceQuote()
@@ -908,6 +1097,7 @@ namespace GoldTicker
             _fontSubPrice = new Font("Segoe UI", 12.5f * scale, FontStyle.Bold, GraphicsUnit.Pixel);
             _fontLabel = new Font("Microsoft YaHei UI", 11.0f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
             _fontTiny = new Font("Segoe UI", 10.0f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
+            _fontMicro = new Font("Segoe UI", 8.5f * scale, FontStyle.Regular, GraphicsUnit.Pixel);
         }
 
         private void DisposeFonts()
@@ -918,6 +1108,7 @@ namespace GoldTicker
             if (_fontSubPrice != null) { _fontSubPrice.Dispose(); _fontSubPrice = null; }
             if (_fontLabel != null) { _fontLabel.Dispose(); _fontLabel = null; }
             if (_fontTiny != null) { _fontTiny.Dispose(); _fontTiny = null; }
+            if (_fontMicro != null) { _fontMicro.Dispose(); _fontMicro = null; }
             _cachedFontDpi = 0;
         }
 
@@ -950,43 +1141,17 @@ namespace GoldTicker
             RectangleF cardRect = new RectangleF(pad, pad, _winWidth - pad * 2, _winHeight - pad * 2);
             float radius = _config.CompactMode ? (cardRect.Height / 2.0f) : (12.0f * s);
 
-            // Theme palette
-            Color bgTop, bgBottom, borderColor, primaryText, secondaryText, mutedText, dividerColor, goldAccent;
-            bool isLight = _config.Theme == WidgetTheme.LightClean;
-
-            if (_config.Theme == WidgetTheme.BlackGold)
-            {
-                bgTop = Color.FromArgb(244, 22, 20, 16);
-                bgBottom = Color.FromArgb(248, 12, 11, 9);
-                borderColor = _isHover ? Color.FromArgb(190, 232, 193, 94) : Color.FromArgb(120, 212, 175, 55);
-                primaryText = Color.FromArgb(255, 247, 214, 118);
-                secondaryText = Color.FromArgb(240, 228, 216, 190);
-                mutedText = Color.FromArgb(220, 198, 184, 152);
-                dividerColor = Color.FromArgb(42, 212, 175, 55);
-                goldAccent = Color.FromArgb(255, 234, 191, 82);
-            }
-            else if (isLight)
-            {
-                bgTop = Color.FromArgb(248, 252, 253, 255);
-                bgBottom = Color.FromArgb(246, 241, 245, 249);
-                borderColor = _isHover ? Color.FromArgb(95, 180, 123, 9) : Color.FromArgb(46, 15, 23, 42);
-                primaryText = Color.FromArgb(255, 15, 23, 42);
-                secondaryText = Color.FromArgb(255, 51, 65, 85);
-                mutedText = Color.FromArgb(200, 100, 116, 139);
-                dividerColor = Color.FromArgb(28, 15, 23, 42);
-                goldAccent = Color.FromArgb(255, 184, 122, 10);
-            }
-            else // DarkFrost
-            {
-                bgTop = Color.FromArgb(240, 27, 32, 43);
-                bgBottom = Color.FromArgb(244, 18, 22, 30);
-                borderColor = _isHover ? Color.FromArgb(125, 245, 196, 81) : Color.FromArgb(52, 255, 255, 255);
-                primaryText = Color.FromArgb(255, 248, 250, 252);
-                secondaryText = Color.FromArgb(240, 203, 213, 225);
-                mutedText = Color.FromArgb(228, 168, 182, 200);
-                dividerColor = Color.FromArgb(28, 255, 255, 255);
-                goldAccent = Color.FromArgb(255, 245, 196, 81);
-            }
+            // Theme palette (shared with trend chart window)
+            ThemePalette pal = ThemePalette.Get(_config.Theme, _isHover);
+            bool isLight = ThemePalette.IsLight(_config.Theme);
+            Color bgTop = pal.BgTop;
+            Color bgBottom = pal.BgBottom;
+            Color borderColor = pal.BorderColor(_isHover);
+            Color primaryText = pal.PrimaryText;
+            Color secondaryText = pal.SecondaryText;
+            Color mutedText = pal.MutedText;
+            Color dividerColor = pal.Divider;
+            Color goldAccent = pal.GoldAccent;
 
             // Soft multi-layer outer shadow
             for (int i = 3; i >= 1; i--)
@@ -1227,35 +1392,20 @@ namespace GoldTicker
                 float row3Y = card.Y + 74.5f * s;
                 float row3H = 17f * s;
 
-                if (_editingGrams)
-                {
-                    RectangleF editBg = new RectangleF(leftX - 3f * s, row3Y - 1f * s, 132f * s, row3H + 2f * s);
-                    using (GraphicsPath bgPath = CreateRoundedRectPath(editBg, 4f * s))
-                    using (SolidBrush bgBrush = new SolidBrush(Color.FromArgb(26, goldAccent.R, goldAccent.G, goldAccent.B)))
-                    {
-                        g.FillPath(bgBrush, bgPath);
-                    }
-                }
-
                 string leftText;
                 Color leftColor;
-                if (_editingGrams)
-                {
-                    leftText = (_editText.Length > 0 ? _editText : "0") + "| g";
-                    leftColor = primaryText;
-                }
-                else if (_config.HoldGrams > 0)
+                if (_config.HoldGrams > 0)
                 {
                     leftText = "持有 " + FormatGrams(_config.HoldGrams) + " g";
                     leftColor = mutedText;
                 }
                 else
                 {
-                    leftText = "点击输入克数";
+                    leftText = "双击输入克数";
                     leftColor = mutedText;
                 }
 
-                double previewGrams = _editingGrams ? ParseEditGrams() : _config.HoldGrams;
+                double previewGrams = _config.HoldGrams;
                 GoldQuote gramQuote = GetGramPriceQuote();
                 string assetText = (previewGrams > 0 && gramQuote.IsValid)
                     ? FormatAsset(previewGrams * gramQuote.Price)
@@ -1270,43 +1420,421 @@ namespace GoldTicker
                     g.DrawString(assetText, _fontBadge, assetBrush, new RectangleF(rightX - 128f * s, row3Y, 128f * s, row3H), sfRight3);
                 }
             }
+
+            // 第 4 行：今日分时走势（内嵌迷你图，悬浮显示该时刻价格）
+            if (_config.ShowTrendChart)
+            {
+                DrawTrendSection(g, card, s, ThemePalette.Get(_config.Theme, _isHover), isLight, primary, _config.PrimaryInstrument);
+            }
+        }
+
+        // ---------------- 今日分时走势（内嵌行） ----------------
+
+        private void BeginTrendFetch()
+        {
+            if (_hwnd == IntPtr.Zero || !TrendWanted) return;
+            if (Interlocked.CompareExchange(ref _trendFetching, 1, 0) != 0) return;
+
+            _trendLoading = true;
+            _trendLastFetchTick = Environment.TickCount;
+            GoldInstrument inst = _config.PrimaryInstrument;
+
+            ThreadPool.QueueUserWorkItem(delegate(object state)
+            {
+                string err = null;
+                IntradayTrend result = null;
+                try
+                {
+                    result = _service.FetchIntradayTrend(inst, out err);
+                }
+                catch (Exception ex)
+                {
+                    err = ex.Message;
+                    result = null;
+                }
+                finally
+                {
+                    Interlocked.Exchange(ref _trendFetching, 0);
+                }
+
+                lock (_trendPendingLock)
+                {
+                    _trendPending = result;
+                    _trendPendingError = err;
+                    _trendPendingInstrument = inst;
+                }
+                if (_hwnd != IntPtr.Zero)
+                {
+                    NativeMethods.PostMessage(_hwnd, NativeMethods.WM_APP_TREND_UPDATED, IntPtr.Zero, IntPtr.Zero);
+                }
+            });
+        }
+
+        private void ApplyTrendUpdate()
+        {
+            IntradayTrend trend;
+            string error;
+            GoldInstrument inst;
+            lock (_trendPendingLock)
+            {
+                trend = _trendPending;
+                error = _trendPendingError;
+                inst = _trendPendingInstrument;
+                _trendPending = null;
+                _trendPendingError = null;
+            }
+
+            _trendLoading = false;
+            if (trend != null)
+            {
+                _trend = trend;
+                _trendInstrument = inst;
+                _trendError = null;
+                NativeMethods.KillTimer(_hwnd, TimerTrimId);
+                NativeMethods.SetTimer(_hwnd, TimerTrimId, 2500, IntPtr.Zero); // 渲染后裁剪工作集
+            }
+            else
+            {
+                _trendError = string.IsNullOrEmpty(error) ? "数据源不可用" : error;
+            }
+
+            _trendHoverIndex = -1;
+            if (_isVisible)
+            {
+                Render();
+            }
+        }
+
+        /// <summary>鼠标移入走势区时定位最近分钟点；返回是否有变化。</summary>
+        private bool UpdateTrendHover()
+        {
+            int newIdx = -1;
+            if (TrendWanted && _trendPlotValid && _trendHasScale &&
+                _trend != null && _trend.Points != null && _trend.Points.Count > 0)
+            {
+                NativeMethods.POINT pt;
+                NativeMethods.GetCursorPos(out pt);
+                float s = _dpi / 96.0f;
+                float cx = (pt.X - _winX) / s;
+                float cy = (pt.Y - _winY) / s;
+
+                if (cx >= _trendPlotRect.Left && cx <= _trendPlotRect.Right &&
+                    cy >= _trendPlotRect.Top - 3f && cy <= _trendPlotRect.Bottom + 10f)
+                {
+                    double targetMinute = (cx - _trendPlotRect.Left) / _trendPlotRect.Width * 1440.0;
+                    int lo = 0;
+                    int hi = _trend.Points.Count - 1;
+                    while (lo < hi)
+                    {
+                        int mid = (lo + hi) >> 1;
+                        if (_trend.Points[mid].MinuteOfDay < targetMinute) lo = mid + 1;
+                        else hi = mid;
+                    }
+                    newIdx = lo;
+                    if (lo > 0 &&
+                        Math.Abs(_trend.Points[lo - 1].MinuteOfDay - targetMinute) <
+                        Math.Abs(_trend.Points[lo].MinuteOfDay - targetMinute))
+                    {
+                        newIdx = lo - 1;
+                    }
+                }
+            }
+
+            if (newIdx != _trendHoverIndex)
+            {
+                _trendHoverIndex = newIdx;
+                return true;
+            }
+            return false;
+        }
+
+        private static float TrendXOf(int minuteOfDay, RectangleF plot)
+        {
+            float m = minuteOfDay;
+            if (m < 0) m = 0;
+            if (m > 1440) m = 1440;
+            return plot.Left + m / 1440f * plot.Width;
+        }
+
+        private static float TrendYOf(double value, RectangleF plot, double yMin, double yMax)
+        {
+            double span = yMax - yMin;
+            if (span <= 0.0001) span = 1;
+            double rel = (value - yMin) / span;
+            if (rel < 0) rel = 0;
+            if (rel > 1) rel = 1;
+            return (float)(plot.Bottom - rel * plot.Height);
+        }
+
+        private void DrawTrendSection(
+            Graphics g,
+            RectangleF card,
+            float s,
+            ThemePalette pal,
+            bool isLight,
+            GoldQuote primary,
+            GoldInstrument inst)
+        {
+            // 分隔线
+            float divY3 = card.Y + 94f * s;
+            using (Pen divPen3 = new Pen(pal.Divider, Math.Max(1.0f, 1.0f * s)))
+            {
+                g.DrawLine(divPen3, card.X + 13f * s, divY3, card.Right - 13f * s, divY3);
+            }
+
+            IntradayTrend trend = _trend;
+            bool haveData = trend != null && trend.Points != null && trend.Points.Count > 0;
+
+            // 绘图区（X 轴 0 → 24 时，无行头，最紧凑）
+            RectangleF plot = new RectangleF(
+                card.X + 6f * s,
+                card.Y + 96f * s,
+                card.Width - 12f * s,
+                38f * s);
+            _trendPlotRect = plot;
+            _trendPlotValid = true;
+
+            double yMin = 0;
+            double yMax = 1;
+            if (haveData)
+            {
+                double min = trend.Low;
+                double max = trend.High;
+                if (trend.PrevClose > 0)
+                {
+                    if (trend.PrevClose < min) min = trend.PrevClose;
+                    if (trend.PrevClose > max) max = trend.PrevClose;
+                }
+                double range = max - min;
+                if (range < 0.0001) range = Math.Max(1.0, Math.Abs(max) * 0.002);
+                double padV = range * 0.12;
+                yMin = min - padV;
+                yMax = max + padV;
+                _trendYMin = yMin;
+                _trendYMax = yMax;
+                _trendHasScale = true;
+            }
+            else
+            {
+                _trendHasScale = false;
+            }
+
+            Color gridColor = isLight
+                ? Color.FromArgb(22, 15, 23, 42)
+                : Color.FromArgb(24, 255, 255, 255);
+
+            // 纵向淡网格（0/6/12/18/24 时）
+            using (Pen vp = new Pen(gridColor, 1f))
+            {
+                for (int t = 360; t <= 1080; t += 360)
+                {
+                    float x = TrendXOf(t, plot);
+                    g.DrawLine(vp, x, plot.Top, x, plot.Bottom);
+                }
+            }
+
+            // 昨收基准虚线
+            if (haveData && trend.PrevClose > 0 && trend.PrevClose >= yMin && trend.PrevClose <= yMax)
+            {
+                float yb = TrendYOf(trend.PrevClose, plot, yMin, yMax);
+                using (Pen bp = new Pen(
+                    Color.FromArgb(130, pal.GoldAccent.R, pal.GoldAccent.G, pal.GoldAccent.B), 1f))
+                {
+                    bp.DashStyle = DashStyle.Dash;
+                    g.DrawLine(bp, plot.Left, yb, plot.Right, yb);
+                }
+            }
+
+            if (haveData)
+            {
+                int n = trend.Points.Count;
+                TrendPoint lastPoint = trend.Points[n - 1];
+                double diff = trend.PrevClose > 0 ? lastPoint.Price - trend.PrevClose : 0;
+                int dir = diff > 0.0001 ? 1 : (diff < -0.0001 ? -1 : 0);
+                Color lineColor = dir == 0
+                    ? pal.GoldAccent
+                    : ThemePalette.GetDirectionColor(dir, isLight, _config.RedUpGreenDown);
+
+                PointF[] pts = new PointF[n];
+                for (int i = 0; i < n; i++)
+                {
+                    TrendPoint p = trend.Points[i];
+                    pts[i] = new PointF(TrendXOf(p.MinuteOfDay, plot), TrendYOf(p.Price, plot, yMin, yMax));
+                }
+
+                // 曲线下渐变填充
+                using (GraphicsPath fillPath = new GraphicsPath())
+                {
+                    fillPath.AddLines(pts);
+                    fillPath.AddLine(pts[n - 1].X, pts[n - 1].Y, pts[n - 1].X, plot.Bottom);
+                    fillPath.AddLine(pts[n - 1].X, plot.Bottom, pts[0].X, plot.Bottom);
+                    fillPath.AddLine(pts[0].X, plot.Bottom, pts[0].X, pts[0].Y);
+                    fillPath.CloseFigure();
+                    using (LinearGradientBrush fillBrush = new LinearGradientBrush(
+                        plot,
+                        Color.FromArgb(isLight ? 52 : 64, lineColor.R, lineColor.G, lineColor.B),
+                        Color.FromArgb(8, lineColor.R, lineColor.G, lineColor.B),
+                        LinearGradientMode.Vertical))
+                    {
+                        g.FillPath(fillBrush, fillPath);
+                    }
+                }
+
+                // 分时折线
+                using (Pen linePen = new Pen(lineColor, 1.4f * s))
+                {
+                    linePen.LineJoin = LineJoin.Round;
+                    if (n > 1) g.DrawLines(linePen, pts);
+                }
+
+                // 收盘点光晕 + 实心圆
+                float lx = pts[n - 1].X;
+                float ly = pts[n - 1].Y;
+                float haloR = 4.5f * s;
+                using (SolidBrush halo = new SolidBrush(Color.FromArgb(60, lineColor.R, lineColor.G, lineColor.B)))
+                {
+                    g.FillEllipse(halo, lx - haloR, ly - haloR, haloR * 2, haloR * 2);
+                }
+                float coreR = 2.2f * s;
+                using (SolidBrush core = new SolidBrush(lineColor))
+                {
+                    g.FillEllipse(core, lx - coreR, ly - coreR, coreR * 2, coreR * 2);
+                }
+
+                // 悬浮十字线 + 圆点 + 提示框
+                if (_trendHoverIndex >= 0 && _trendHoverIndex < n)
+                {
+                    DrawTrendHover(g, card, plot, trend, pal, isLight, s, inst, lineColor);
+                }
+            }
+            else
+            {
+                string centerText = _trendLoading
+                    ? "正在加载今日分时..."
+                    : (_trend == null ? "暂无走势数据（自动重试中）" : "今日暂无分时数据（休市中）");
+                using (SolidBrush cb = new SolidBrush(Color.FromArgb(190, 148, 163, 184)))
+                using (StringFormat sfC = CreateStringFormat(StringAlignment.Center, StringAlignment.Center))
+                {
+                    g.DrawString(centerText, _fontMicro, cb, plot, sfC);
+                }
+            }
+
+            // X 轴刻度：叠加在绘图区底部（零额外高度）
+            using (SolidBrush tb = new SolidBrush(Color.FromArgb(170, pal.MutedText.R, pal.MutedText.G, pal.MutedText.B)))
+            using (StringFormat sfL2 = CreateStringFormat(StringAlignment.Near, StringAlignment.Center))
+            using (StringFormat sfC2 = CreateStringFormat(StringAlignment.Center, StringAlignment.Center))
+            using (StringFormat sfR2 = CreateStringFormat(StringAlignment.Far, StringAlignment.Center))
+            {
+                float labelY = plot.Bottom - 10f * s;
+                g.DrawString("00:00", _fontMicro, tb, new RectangleF(plot.Left + 1f * s, labelY, 40f * s, 9f * s), sfL2);
+                g.DrawString("12:00", _fontMicro, tb, new RectangleF(plot.Left + plot.Width * 0.5f - 20f * s, labelY, 40f * s, 9f * s), sfC2);
+                g.DrawString("24:00", _fontMicro, tb, new RectangleF(plot.Right - 41f * s, labelY, 40f * s, 9f * s), sfR2);
+            }
+        }
+
+        private void DrawTrendHover(
+            Graphics g,
+            RectangleF card,
+            RectangleF plot,
+            IntradayTrend trend,
+            ThemePalette pal,
+            bool isLight,
+            float s,
+            GoldInstrument inst,
+            Color lineColor)
+        {
+            TrendPoint hp = trend.Points[_trendHoverIndex];
+            float hx = TrendXOf(hp.MinuteOfDay, plot);
+            float hy = TrendYOf(hp.Price, plot, _trendYMin, _trendYMax);
+
+            double prev = trend.PrevClose;
+            double diff = prev > 0 ? hp.Price - prev : 0;
+            double pct = prev > 0 ? diff / prev * 100.0 : 0;
+            Color dirColor = ThemePalette.GetDirectionColor(
+                diff > 0.0001 ? 1 : (diff < -0.0001 ? -1 : 0), isLight, _config.RedUpGreenDown);
+
+            // 十字虚线（仅竖线，横线过短省略）
+            using (Pen cp = new Pen(Color.FromArgb(150, dirColor.R, dirColor.G, dirColor.B), 1f))
+            {
+                cp.DashStyle = DashStyle.Dash;
+                g.DrawLine(cp, hx, plot.Top, hx, plot.Bottom);
+            }
+
+            // 数据点
+            float dotR = 2.6f * s;
+            using (SolidBrush dotBrush = new SolidBrush(dirColor))
+            {
+                g.FillEllipse(dotBrush, hx - dotR, hy - dotR, dotR * 2, dotR * 2);
+            }
+            using (Pen ring = new Pen(Color.FromArgb(200, pal.PrimaryText.R, pal.PrimaryText.G, pal.PrimaryText.B), 1f * s))
+            {
+                g.DrawEllipse(ring, hx - dotR - 1f * s, hy - dotR - 1f * s, (dotR + 1f * s) * 2, (dotR + 1f * s) * 2);
+            }
+
+            // 提示框：时间 + 涨跌% / 价格 / 今日高低
+            string tTime = (hp.MinuteOfDay / 60).ToString("00", CultureInfo.InvariantCulture) + ":" +
+                           (hp.MinuteOfDay % 60).ToString("00", CultureInfo.InvariantCulture);
+            string tPrice = Fmt.Price(inst, hp.Price);
+            string tPct = prev > 0 ? Fmt.Percent(pct) : "--";
+            string tHL = prev > 0
+                ? "高 " + Fmt.Axis(trend.High, trend.High - trend.Low) + " · 低 " + Fmt.Axis(trend.Low, trend.High - trend.Low)
+                : "";
+
+            float boxW = 112f * s;
+            float boxH = (tHL.Length > 0 ? 47f : 32f) * s;
+            float bx = hx + 10f * s;
+            if (bx + boxW > card.Right - 6f * s) bx = hx - 10f * s - boxW;
+            if (bx < card.X + 4f * s) bx = card.X + 4f * s;
+            float by = hy - boxH - 8f * s;
+            if (by < card.Y + 60f * s) by = hy + 8f * s;
+            if (by + boxH > card.Bottom - 2f * s) by = card.Bottom - boxH - 2f * s;
+
+            RectangleF boxRect = new RectangleF(bx, by, boxW, boxH);
+            using (GraphicsPath boxPath = CreateRoundedRectPath(boxRect, 5f * s))
+            {
+                using (SolidBrush bg = new SolidBrush(Color.FromArgb(isLight ? 250 : 246, pal.BgTop.R, pal.BgTop.G, pal.BgTop.B)))
+                {
+                    g.FillPath(bg, boxPath);
+                }
+                using (Pen border = new Pen(Color.FromArgb(150, pal.GoldAccent.R, pal.GoldAccent.G, pal.GoldAccent.B), 1f))
+                {
+                    g.DrawPath(border, boxPath);
+                }
+            }
+
+            using (StringFormat sfL = CreateStringFormat(StringAlignment.Near, StringAlignment.Center))
+            using (StringFormat sfR = CreateStringFormat(StringAlignment.Far, StringAlignment.Center))
+            {
+                using (SolidBrush tb = new SolidBrush(pal.MutedText))
+                {
+                    g.DrawString(tTime, _fontMicro, tb, new RectangleF(bx + 7f * s, by + 3.5f * s, 46f * s, 12f * s), sfL);
+                    if (tHL.Length > 0)
+                    {
+                        g.DrawString(tHL, _fontMicro, tb, new RectangleF(bx + 7f * s, by + boxH - 13.5f * s, boxW - 14f * s, 11f * s), sfL);
+                    }
+                }
+                using (SolidBrush pb = new SolidBrush(dirColor))
+                {
+                    g.DrawString(tPct, _fontBadge, pb, new RectangleF(bx + boxW - 52f * s, by + 2.5f * s, 45f * s, 13f * s), sfR);
+                    float priceY = tHL.Length > 0 ? 15f : 15.5f;
+                    g.DrawString(tPrice, _fontSubPrice, pb, new RectangleF(bx + 7f * s, by + priceY * s, boxW - 14f * s, 15f * s), sfL);
+                }
+            }
         }
 
         private Color GetChangeColor(double changePct, bool isLight)
         {
-            if (Math.Abs(changePct) < 0.0001)
-            {
-                return isLight ? Color.FromArgb(255, 100, 116, 139) : Color.FromArgb(255, 148, 163, 184);
-            }
-            bool isUp = changePct > 0;
-            bool useRed = _config.RedUpGreenDown ? isUp : !isUp;
-            if (useRed)
-            {
-                return isLight ? Color.FromArgb(255, 220, 38, 38) : Color.FromArgb(255, 255, 96, 110);
-            }
-            return isLight ? Color.FromArgb(255, 5, 150, 105) : Color.FromArgb(255, 45, 212, 143);
+            return ThemePalette.GetChangeColor(changePct, isLight, _config.RedUpGreenDown);
         }
 
         private Color GetDirectionColor(int dir, bool isLight)
         {
-            if (dir == 0) return isLight ? Color.Black : Color.White;
-            bool useRed = _config.RedUpGreenDown ? (dir > 0) : (dir < 0);
-            if (useRed)
-            {
-                return isLight ? Color.FromArgb(255, 220, 38, 38) : Color.FromArgb(255, 255, 106, 118);
-            }
-            return isLight ? Color.FromArgb(255, 5, 150, 105) : Color.FromArgb(255, 52, 220, 152);
+            return ThemePalette.GetDirectionColor(dir, isLight, _config.RedUpGreenDown);
         }
 
         private static Color GetHealthColor(DataHealth health)
         {
-            switch (health)
-            {
-                case DataHealth.Live: return Color.FromArgb(255, 45, 212, 143);
-                case DataHealth.Fallback: return Color.FromArgb(255, 245, 180, 56);
-                case DataHealth.Offline: return Color.FromArgb(255, 244, 63, 94);
-                default: return Color.FromArgb(255, 148, 163, 184);
-            }
+            return ThemePalette.GetHealthColor(health);
         }
 
         private static string GetCompactTag(GoldInstrument inst)
@@ -1325,19 +1853,12 @@ namespace GoldTicker
 
         private static string FormatPrice(GoldInstrument inst, double price)
         {
-            string prefix = AppConfig.GetInstrumentCurrencyPrefix(inst);
-            if (price >= 1000.0)
-            {
-                return prefix + price.ToString("N2", CultureInfo.InvariantCulture);
-            }
-            return prefix + price.ToString("0.00", CultureInfo.InvariantCulture);
+            return Fmt.Price(inst, price);
         }
 
         private static string FormatPercent(double pct)
         {
-            if (pct > 0.0001) return "+" + pct.ToString("0.00", CultureInfo.InvariantCulture) + "%";
-            if (pct < -0.0001) return pct.ToString("0.00", CultureInfo.InvariantCulture) + "%";
-            return "0.00%";
+            return Fmt.Percent(pct);
         }
 
         private static StringFormat CreateStringFormat(StringAlignment horiz, StringAlignment vert)

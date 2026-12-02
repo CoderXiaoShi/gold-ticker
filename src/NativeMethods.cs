@@ -1,4 +1,5 @@
 using System;
+using System.Text;
 using System.Runtime.InteropServices;
 
 namespace GoldTicker
@@ -28,6 +29,7 @@ namespace GoldTicker
         public const uint WM_APP_TRAY = WM_APP + 1;
         public const uint WM_APP_DATA_UPDATED = WM_APP + 2;
         public const uint WM_APP_SHOW_EXISTING = WM_APP + 3;
+        public const uint WM_APP_TREND_UPDATED = WM_APP + 4;
 
         // Window styles
         public const uint CS_DBLCLKS = 0x0008;
@@ -84,6 +86,21 @@ namespace GoldTicker
         // TrackMouseEvent
         public const uint TME_LEAVE = 0x00000002;
 
+        // Native EDIT control (持有克数输入)
+        public const int GWL_WNDPROC = -4;
+        public const uint WM_PAINT = 0x000F;
+        public const uint WM_SETFONT = 0x0030;
+        public const uint WM_GETFONT = 0x0031;
+        public const uint WM_GETTEXT = 0x000D;
+        public const uint WM_GETTEXTLENGTH = 0x000E;
+        public const uint EM_SETSEL = 0x00B1;
+        public const uint WM_COMMAND = 0x0111;
+        public const uint WM_CTLCOLOREDIT = 0x0133;
+        public const int EN_KILLFOCUS = 0x0200;
+        public const int SW_SHOWNA = 8;
+        public const int WS_CHILD = 0x40000000;
+        public const int ES_AUTOHSCROLL = 0x0080;
+
         // Virtual key codes
         public const int VK_BACK = 0x08;
         public const int VK_RETURN = 0x0D;
@@ -100,6 +117,7 @@ namespace GoldTicker
 
         // WinHTTP constants
         public const uint WINHTTP_ACCESS_TYPE_DEFAULT_PROXY = 0;
+        public const uint WINHTTP_ACCESS_TYPE_NO_PROXY = 1;
         public const uint WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY = 4;
         public const uint WINHTTP_FLAG_SECURE = 0x00800000;
         public const uint WINHTTP_ADDREQ_FLAG_ADD = 0x20000000;
@@ -258,6 +276,12 @@ namespace GoldTicker
             int x, int y, int nWidth, int nHeight,
             IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
 
+        [DllImport("user32.dll", CharSet = CharSet.Ansi, SetLastError = true)]
+        public static extern IntPtr CreateWindowExA(
+            uint dwExStyle, string lpClassName, string lpWindowName, uint dwStyle,
+            int x, int y, int nWidth, int nHeight,
+            IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
+
         [DllImport("user32.dll", SetLastError = true)]
         public static extern bool DestroyWindow(IntPtr hWnd);
 
@@ -294,6 +318,9 @@ namespace GoldTicker
 
         [DllImport("user32.dll")]
         public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr GetForegroundWindow();
 
         [DllImport("user32.dll")]
         public static extern IntPtr SetCapture(IntPtr hWnd);
@@ -468,6 +495,62 @@ namespace GoldTicker
 
         [DllImport("winhttp.dll", SetLastError = true)]
         public static extern bool WinHttpCloseHandle(IntPtr hInternet);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern bool SetWindowText(IntPtr hWnd, string lpString);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr CallWindowProc(IntPtr lpPrevWndFunc, IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        public static extern IntPtr SendMessage(IntPtr hWnd, uint msg, IntPtr wParam, StringBuilder lParam);
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct PAINTSTRUCT
+        {
+            public IntPtr hdc;
+            public bool fErase;
+            public RECT rcPaint;
+            public bool fRestore;
+            public bool fIncUpdate;
+            [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)]
+            public byte[] rgbReserved;
+        }
+
+        [DllImport("user32.dll")]
+        public static extern IntPtr BeginPaint(IntPtr hWnd, ref PAINTSTRUCT lpPaint);
+
+        [DllImport("user32.dll")]
+        public static extern bool EndPaint(IntPtr hWnd, ref PAINTSTRUCT lpPaint);
+
+        [DllImport("user32.dll")]
+        public static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
+
+        [DllImport("user32.dll")]
+        public static extern int FillRect(IntPtr hDC, ref RECT lprc, IntPtr hbr);
+
+        [DllImport("user32.dll")]
+        public static extern int FrameRect(IntPtr hDC, ref RECT lprc, IntPtr hbr);
+
+        // gdi32.dll (edit coloring)
+        [DllImport("gdi32.dll")]
+        public static extern IntPtr CreateSolidBrush(uint COLORREF);
+
+        [DllImport("gdi32.dll")]
+        public static extern uint SetBkColor(IntPtr hdc, uint COLORREF);
+
+        [DllImport("gdi32.dll")]
+        public static extern uint SetTextColor(IntPtr hdc, uint COLORREF);
+
+        // imm32.dll (numeric edit: disable IME composition)
+        [DllImport("imm32.dll")]
+        public static extern IntPtr ImmAssociateContext(IntPtr hWnd, IntPtr hIMC);
 
         // ws2_32.dll (lightweight native DNS resolution for host/IP safety check without loading System.Net/System.Configuration)
         [DllImport("ws2_32.dll")]

@@ -89,8 +89,13 @@ namespace GoldTicker
         internal const string GoldApiUrl =
             "https://api.gold-api.com/price/XAU";
 
+        // 分时走势（分钟级，ndays=1 = 最近一个交易日；按日历日过滤即得“今日 0 点 → 24 点”）
+        // fields1 需保留全集才能返回 preClose/prePrice（昨收基准线）
+        internal const string EastmoneyTrendUrlFormat =
+            "https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid={0}&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13&fields2=f51,f52,f53&iscr=0&ndays=1";
+
         private IntPtr _session;
-        private readonly byte[] _readBuffer = new byte[4096];
+        private IntPtr _sessionNoProxy; // 直连会话（分时接口代理链路抖动时的兜底）
         private bool _wsaInitialized;
         private GoldSnapshot _lastSnapshot;
         private bool _disposed;
@@ -120,43 +125,45 @@ namespace GoldTicker
 
         private void InitWinHttpSession()
         {
-            _session = NativeMethods.WinHttpOpen(
+            _session = OpenSession(NativeMethods.WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY);
+            if (_session == IntPtr.Zero)
+            {
+                _session = OpenSession(NativeMethods.WINHTTP_ACCESS_TYPE_DEFAULT_PROXY);
+            }
+            // 直连会话：绕过系统代理，用于分时接口兜底
+            _sessionNoProxy = OpenSession(NativeMethods.WINHTTP_ACCESS_TYPE_NO_PROXY);
+        }
+
+        private IntPtr OpenSession(uint accessType)
+        {
+            IntPtr session = NativeMethods.WinHttpOpen(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) GoldTicker/1.0",
-                NativeMethods.WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                accessType,
                 null,
                 null,
                 0);
 
-            if (_session == IntPtr.Zero)
+            if (session != IntPtr.Zero)
             {
-                _session = NativeMethods.WinHttpOpen(
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) GoldTicker/1.0",
-                    NativeMethods.WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                    null,
-                    null,
-                    0);
-            }
-
-            if (_session != IntPtr.Zero)
-            {
-                NativeMethods.WinHttpSetTimeouts(_session, 3000, 4000, 4000, 5000);
+                NativeMethods.WinHttpSetTimeouts(session, 3000, 4000, 4000, 5000);
 
                 uint protocols = NativeMethods.WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 |
                                  NativeMethods.WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
                 if (!NativeMethods.WinHttpSetOption(
-                    _session,
+                    session,
                     NativeMethods.WINHTTP_OPTION_SECURE_PROTOCOLS,
                     ref protocols,
                     4))
                 {
                     protocols = NativeMethods.WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
                     NativeMethods.WinHttpSetOption(
-                        _session,
+                        session,
                         NativeMethods.WINHTTP_OPTION_SECURE_PROTOCOLS,
                         ref protocols,
                         4);
                 }
             }
+            return session;
         }
 
         public GoldSnapshot FetchLatest()
@@ -218,6 +225,165 @@ namespace GoldTicker
                 return null;
             }
             return ParseGoldApi(body);
+        }
+
+        /// <summary>最近一次成功快照中的美元离岸汇率（供“国际折算”品种换算分时用）。</summary>
+        public double LatestUsdCnh
+        {
+            get
+            {
+                GoldSnapshot s = _lastSnapshot;
+                return s != null ? s.UsdCnh : 0;
+            }
+        }
+
+        /// <summary>
+        /// 抓取指定品种的今日分时走势（东方财富 trends2 接口，分钟级）。
+        /// “国际折算”品种取 XAU 分时并按最新汇率折算为人民币/克。
+        /// </summary>
+        public IntradayTrend FetchIntradayTrend(GoldInstrument inst, out string error)
+        {
+            error = null;
+            string url = string.Format(
+                CultureInfo.InvariantCulture,
+                EastmoneyTrendUrlFormat,
+                GetEastmoneySecid(inst));
+
+            // 分时接口偶发链路重置（尤其系统代理场景），依次尝试：代理 → 直连 → 代理
+            string body = null;
+            IntPtr[] sessions = new IntPtr[] { _session, _sessionNoProxy, _session };
+            for (int attempt = 0; attempt < sessions.Length; attempt++)
+            {
+                IntPtr session = sessions[attempt];
+                if (session == IntPtr.Zero) continue;
+                body = HttpGetTextOnSession(session, url, null, out error);
+                if (!string.IsNullOrEmpty(body)) break;
+            }
+            if (string.IsNullOrEmpty(body))
+            {
+                if (string.IsNullOrEmpty(error)) error = "分时接口返回为空";
+                return null;
+            }
+
+            double fx = 0;
+            if (inst == GoldInstrument.XauCnyGram)
+            {
+                fx = LatestUsdCnh;
+                if (fx <= 0)
+                {
+                    error = "美元汇率未就绪，无法折算";
+                    return null;
+                }
+            }
+
+            IntradayTrend trend = ParseTrendResponse(body, inst, fx);
+            if (trend == null)
+            {
+                error = "分时数据解析失败";
+            }
+            return trend;
+        }
+
+        private static string GetEastmoneySecid(GoldInstrument inst)
+        {
+            switch (inst)
+            {
+                case GoldInstrument.Au9999: return "118.AU9999";
+                case GoldInstrument.AuTd: return "118.AUTD";
+                case GoldInstrument.ShfeAu: return "113.aum";
+                case GoldInstrument.XauUsd: return "122.XAU";
+                case GoldInstrument.ComexGc: return "101.GC00Y";
+                case GoldInstrument.XauCnyGram: return "122.XAU"; // 本地折算
+                default: return "118.AU9999";
+            }
+        }
+
+        private IntradayTrend ParseTrendResponse(string json, GoldInstrument inst, double fxToRmb)
+        {
+            int dataIdx = json.IndexOf("\"data\":", StringComparison.Ordinal);
+            if (dataIdx < 0) return null;
+            string dataSection = json.Substring(dataIdx);
+
+            double prevClose;
+            if (!ExtractJsonDouble(dataSection, "preClose", out prevClose) || prevClose <= 0)
+            {
+                if (!ExtractJsonDouble(dataSection, "prePrice", out prevClose) || prevClose <= 0)
+                {
+                    prevClose = 0;
+                }
+            }
+
+            int trendsIdx = dataSection.IndexOf("\"trends\":[", StringComparison.Ordinal);
+            if (trendsIdx < 0) return null;
+
+            // 只保留日历日 = 今天的点（夜盘 20:00 后属于次一交易日，由明日展示）
+            string today = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            List<TrendPoint> points = new List<TrendPoint>(1024);
+            double minPrice = double.MaxValue;
+            double maxPrice = double.MinValue;
+
+            int pos = trendsIdx + "\"trends\":[".Length;
+            while (pos < dataSection.Length)
+            {
+                int q1 = dataSection.IndexOf('"', pos);
+                if (q1 < 0) break;
+                int q2 = dataSection.IndexOf('"', q1 + 1);
+                if (q2 < 0) break;
+                string entry = dataSection.Substring(q1 + 1, q2 - q1 - 1);
+                pos = q2 + 1;
+
+                // 格式: "yyyy-MM-dd HH:mm,open,price[,high,low,...]"（fields2=f51,f52,f53）
+                if (entry.Length < 17 || !entry.StartsWith(today, StringComparison.Ordinal)) continue;
+                int sp = entry.IndexOf(' ');
+                int c1 = entry.IndexOf(',', sp);
+                if (sp <= 0 || c1 <= sp) continue;
+                int c2 = entry.IndexOf(',', c1 + 1);
+                string priceTok = c2 > c1 ? entry.Substring(c1 + 1, c2 - c1 - 1) : entry.Substring(c1 + 1);
+
+                double price;
+                if (!double.TryParse(priceTok, NumberStyles.Float, CultureInfo.InvariantCulture, out price) || price <= 0)
+                {
+                    continue;
+                }
+
+                string hm = entry.Substring(sp + 1, c1 - sp - 1); // HH:mm
+                int colon = hm.IndexOf(':');
+                int hh;
+                int mm;
+                if (colon <= 0 ||
+                    !int.TryParse(hm.Substring(0, colon), NumberStyles.None, CultureInfo.InvariantCulture, out hh) ||
+                    !int.TryParse(hm.Substring(colon + 1), NumberStyles.None, CultureInfo.InvariantCulture, out mm))
+                {
+                    continue;
+                }
+
+                if (fxToRmb > 0)
+                {
+                    price = Math.Round(price * fxToRmb / GramsPerTroyOunce, 2);
+                }
+
+                TrendPoint p = new TrendPoint();
+                p.MinuteOfDay = hh * 60 + mm;
+                p.Price = price;
+                points.Add(p);
+
+                if (price < minPrice) minPrice = price;
+                if (price > maxPrice) maxPrice = price;
+            }
+
+            if (points.Count == 0 && prevClose <= 0) return null;
+
+            IntradayTrend t = new IntradayTrend();
+            t.Instrument = inst;
+            t.Points = points;
+            t.PrevClose = (fxToRmb > 0 && prevClose > 0)
+                ? Math.Round(prevClose * fxToRmb / GramsPerTroyOunce, 2)
+                : prevClose;
+            t.High = points.Count > 0 ? maxPrice : 0;
+            t.Low = points.Count > 0 ? minPrice : 0;
+            t.SourceName = fxToRmb > 0 ? "东方财富·折算" : "东方财富";
+            t.FetchedAt = DateTime.Now;
+            return t;
         }
 
         private GoldSnapshot CommitSnapshot(GoldSnapshot next)
@@ -630,15 +796,16 @@ namespace GoldTicker
 
         private string HttpGetText(string url, string extraHeaders, out string error)
         {
+            return HttpGetTextOnSession(_session, url, extraHeaders, out error);
+        }
+
+        private string HttpGetTextOnSession(IntPtr session, string url, string extraHeaders, out string error)
+        {
             error = null;
-            if (_session == IntPtr.Zero)
+            if (session == IntPtr.Zero)
             {
-                InitWinHttpSession();
-                if (_session == IntPtr.Zero)
-                {
-                    error = "WinHTTP session unavailable";
-                    return null;
-                }
+                error = "WinHTTP session unavailable";
+                return null;
             }
 
             bool isHttps;
@@ -654,7 +821,7 @@ namespace GoldTicker
             IntPtr hRequest = IntPtr.Zero;
             try
             {
-                hConnect = NativeMethods.WinHttpConnect(_session, host, port, 0);
+                hConnect = NativeMethods.WinHttpConnect(session, host, port, 0);
                 if (hConnect == IntPtr.Zero)
                 {
                     error = "WinHttpConnect failed";
@@ -710,6 +877,8 @@ namespace GoldTicker
                     return null;
                 }
 
+                // 每次请求使用独立缓冲，允许行情与走势图并发抓取
+                byte[] buffer = new byte[16384];
                 List<byte> allBytes = new List<byte>(2048);
                 while (true)
                 {
@@ -719,9 +888,9 @@ namespace GoldTicker
                         break;
                     }
 
-                    uint toRead = avail > (uint)_readBuffer.Length ? (uint)_readBuffer.Length : avail;
+                    uint toRead = avail > (uint)buffer.Length ? (uint)buffer.Length : avail;
                     uint read;
-                    if (!NativeMethods.WinHttpReadData(hRequest, _readBuffer, toRead, out read) || read == 0)
+                    if (!NativeMethods.WinHttpReadData(hRequest, buffer, toRead, out read) || read == 0)
                     {
                         break;
                     }
@@ -729,13 +898,13 @@ namespace GoldTicker
                     if (allBytes.Count + (int)read > MaxResponseBytes)
                     {
                         int allow = MaxResponseBytes - allBytes.Count;
-                        for (int i = 0; i < allow; i++) allBytes.Add(_readBuffer[i]);
+                        for (int i = 0; i < allow; i++) allBytes.Add(buffer[i]);
                         break;
                     }
 
                     for (int i = 0; i < (int)read; i++)
                     {
-                        allBytes.Add(_readBuffer[i]);
+                        allBytes.Add(buffer[i]);
                     }
                 }
 
@@ -1015,6 +1184,11 @@ namespace GoldTicker
             {
                 NativeMethods.WinHttpCloseHandle(_session);
                 _session = IntPtr.Zero;
+            }
+            if (_sessionNoProxy != IntPtr.Zero)
+            {
+                NativeMethods.WinHttpCloseHandle(_sessionNoProxy);
+                _sessionNoProxy = IntPtr.Zero;
             }
         }
     }

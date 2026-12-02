@@ -85,7 +85,7 @@ namespace GoldTicker
                     }
                 };
 
-                window = new FloatingWindow(config, requestRefresh, intervalChanged);
+                window = new FloatingWindow(config, service, requestRefresh, intervalChanged);
                 try
                 {
                     if (!window.Create())
@@ -186,6 +186,49 @@ namespace GoldTicker
                 else
                 {
                     PrintSnapshot(latest);
+                }
+                Console.WriteLine("=== 5. Intraday Trend Fetch (Eastmoney trends2) ===");
+                string trendErr;
+                IntradayTrend trend = service.FetchIntradayTrend(GoldInstrument.Au9999, out trendErr);
+                if (trend == null || trend.Points == null || trend.Points.Count == 0)
+                {
+                    Console.WriteLine("FAIL: trend fetch failed: " + (trendErr ?? "<null>"));
+                    failures++;
+                }
+                else
+                {
+                    TrendPoint first = trend.Points[0];
+                    TrendPoint lastP = trend.Points[trend.Points.Count - 1];
+                    Console.WriteLine(string.Format(
+                        CultureInfo.InvariantCulture,
+                        "Points={0} PrevClose={1:0.00} High={2:0.00} Low={3:0.00} First={4:00}:{5:00}@{6:0.00} Last={7:00}:{8:00}@{9:0.00} Source={10}",
+                        trend.Points.Count,
+                        trend.PrevClose,
+                        trend.High,
+                        trend.Low,
+                        first.MinuteOfDay / 60,
+                        first.MinuteOfDay % 60,
+                        first.Price,
+                        lastP.MinuteOfDay / 60,
+                        lastP.MinuteOfDay % 60,
+                        lastP.Price,
+                        trend.SourceName));
+
+                    // 校验：点按时间升序，价格均在 (0, 高低界] 内
+                    bool sorted = true;
+                    for (int i = 1; i < trend.Points.Count; i++)
+                    {
+                        if (trend.Points[i].MinuteOfDay < trend.Points[i - 1].MinuteOfDay)
+                        {
+                            sorted = false;
+                            break;
+                        }
+                    }
+                    if (!sorted || trend.High <= 0 || trend.Low <= 0)
+                    {
+                        Console.WriteLine("FAIL: trend data consistency check failed");
+                        failures++;
+                    }
                 }
             }
 
