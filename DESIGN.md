@@ -192,8 +192,13 @@
 
 ### 5.4 其他交互
 
-- **双击**：双行 ↔ 极简胶囊切换。
-- **右键悬浮窗 / 托盘图标**：完整设置菜单（品种 6 选 1、模式、今日走势图开关、主题、配色习惯、不透明度 5 档、频率 4 档、置顶、鼠标穿透、自启、立即刷新、隐藏/显示、重置位置、退出）。
+- **双击克数区域**：弹出**原生 EDIT 输入框**编辑持有克数（单击该区域仍为拖动浮窗）。
+  - 输入框为独立顶层弹出窗口（`WS_POPUP + TOPMOST + TOOLWINDOW`），内嵌 ANSI 版 EDIT 子控件，精确定位覆盖卡片克数行；深色主题配色经宿主 `WM_CTLCOLOREDIT` 提供，金色细边框。
+  - 能力全部原生：方向键移动光标、Home/End、Shift+方向/双击选中、Ctrl+C/V、回车确认、Esc 取消、失焦自动提交、无效输入保持原值；打开时自动全选可直接覆盖输入。
+  - 数字输入禁用 IME（`ImmAssociateContext(hwnd, NULL)`），避免中文输入法截获数字键。
+  - **实现注意**：① 子类化 EDIT 的委托 thunk 被 Windows 视为 ANSI 过程，故 EDIT 必须用 `CreateWindowExA` 创建，否则 Unicode/ANSI 编组转换会丢字符（读 "20" 得 "2"）；② `WM_COMMAND` 通知码在 `HIWORD(wParam)`，控件句柄在 `lParam`，不可混用；③ 读取文本用 `WM_GETTEXTLENGTH + WM_GETTEXT`（`AllocHGlobal + PtrToStringUni`），且不得在宿主隐藏前读取。
+- **双击（克数区域外）**：双行 ↔ 极简胶囊切换。
+- **右键悬浮窗 / 托盘图标**：完整设置菜单（品种 6 选 1、模式、今日走势开关、主题、配色习惯、不透明度 5 档、频率 4 档、置顶、鼠标穿透、自启、立即刷新、隐藏/显示、重置位置、退出）。
 - **鼠标穿透**开启后悬浮窗不响应鼠标，从托盘/状态栏菜单可关闭（防自锁）。
 - 悬浮窗不抢焦点（`WS_EX_NOACTIVATE` / `nonactivatingPanel`），点击其他窗口不受影响。
 
@@ -270,6 +275,7 @@
 | 布局/尺寸/渲染 | `FloatingWindow.cs`（逻辑常量 + DrawDual/DrawCompact） | `PanelController.swift`（尺寸常量 + applyLayout/render） |
 | 主题配色 | `ThemePalette.cs`（共享） | `PanelController.swift`（palette()） |
 | 今日走势行 | `FloatingWindow.cs`（内嵌绘制 + 悬浮）+ `GoldDataService.FetchIntradayTrend` + `TrendData.cs` | **待同步**（见 §3.8/§5.5 规格与 §10.3 说明） |
+| 克数原生编辑框 | `FloatingWindow.cs`（`EnsureGramsEditor`/`GramsBoxProc`/`GramsHolderProc`，ANSI EDIT + 委托子类化） | 同左（macOS 用 NSTextField + delegate 即可，无 A/W 问题） |
 | 菜单项 | `FloatingWindow.cs`（ShowContextMenu + 命令 ID） | `PanelController.swift`（fillMenu + @objc 动作） |
 | 开机自启 | `Config.cs`（注册表） | `AppConfig.swift`（LaunchAgent） |
 | 自检用例 | `Program.cs`（RunSelfTest） | `SelfTest.swift` |
